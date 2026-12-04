@@ -303,3 +303,20 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+# ========== В bot.py — где подключаются роутеры ==========
+#
+# Найди строки вида:
+#   dp.include_router(...)
+#   или
+#   dp.include_router(handlers_user.router)
+#
+# ДО handlers_user (или сразу после создания dp) добавь:
+
+from handlers_pack import router as pack_router
+dp.include_router(pack_router)
+
+# pack_router должен быть РАНЬШЕ handlers_user.router,
+# либо в handlers_user.cb_period в начале стоит return при SKIP_LOCATION_PICK
+# (см. handlers_user_PATCH.py).
+
