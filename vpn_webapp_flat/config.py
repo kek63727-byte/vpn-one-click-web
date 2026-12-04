@@ -362,3 +362,26 @@ BACKUP_EVERY_HOURS = int(os.getenv("BACKUP_EVERY_HOURS", "24"))
 
 # ============ FSM STORAGE ============
 REDIS_URL = os.getenv("REDIS_URL", "").strip()
+
+# ========== ВСТАВИТЬ В КОНЕЦ config.py ==========
+
+# ============ REMNAWAVE (docs.rw) ============
+REMNAWAVE_ENABLED = os.getenv("REMNAWAVE_ENABLED", "false").lower() in ("1", "true", "yes")
+REMNAWAVE_BASE_URL = (os.getenv("REMNAWAVE_BASE_URL", "") or "").rstrip("/")
+REMNAWAVE_TOKEN = os.getenv("REMNAWAVE_TOKEN", "") or ""
+REMNAWAVE_SQUAD_UUIDS = os.getenv("REMNAWAVE_SQUAD_UUIDS", "") or ""
+REMNAWAVE_TRAFFIC_LIMIT_GB = int(os.getenv("REMNAWAVE_TRAFFIC_LIMIT_GB", "0") or 0)
+REMNAWAVE_HWID_LIMIT = int(os.getenv("REMNAWAVE_HWID_LIMIT", "0") or 0)
+
+# ============ PACK (без выбора страны) ============
+PACK_REGION = os.getenv("PACK_REGION", "Pack")
+SKIP_LOCATION_PICK = os.getenv("SKIP_LOCATION_PICK", "true").lower() in ("1", "true", "yes")
+
+# Если PERIOD_DAYS уже есть в config.py — этот блок не дублируй
+if "PERIOD_DAYS" not in globals():
+    PERIOD_DAYS = {
+        "trial": 3,
+        "month": 30,
+        "year": 365,
+    }
+
