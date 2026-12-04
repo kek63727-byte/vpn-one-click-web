@@ -1257,6 +1257,13 @@ async def cb_devices(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("per:"))
 async def cb_period(call: CallbackQuery, state: FSMContext):
+    # Режим пака: выбор страны отключён — обработает handlers_pack
+    try:
+        from config import SKIP_LOCATION_PICK
+        if SKIP_LOCATION_PICK:
+            return
+    except Exception:
+        pass
     lang = await _lang(call.from_user.id)
     rate = await _rate(lang)
     _, plan, devices, period = call.data.split(":")
@@ -1930,23 +1937,39 @@ async def _fulfill(target: Message, user_id: int, order: dict, bot: Bot, paid_mo
 
         return
 
+    last_exp = None
+    sold_cfgs = []
     for idx, cid in enumerate(config_ids, start=1):
         expires = await db.mark_sold(cid, user_id, order["plan"], order["period"])
+        last_exp = expires
+        cfg = await db.get_config(cid)
+        if cfg:
+            sold_cfgs.append((cfg, expires))
+
+    # Выдача ссылок / конфигов в чат
+    for idx, (cfg, exp) in enumerate(sold_cfgs, start=1):
+        try:
+            await _send_config(target, cfg, exp or last_exp or datetime.utcnow(), idx, len(sold_cfgs), lang)
+        except Exception:
+            log.exception("send config %s", cfg.get("id"))
 
     from config import WEBAPP_URL
     from aiogram.utils.keyboard import InlineKeyboardBuilder
     from aiogram.types import WebAppInfo
-    kb = InlineKeyboardBuilder()
-    kb.button(
-        text=_tt(lang, "📲 Открыть мини апп", "📲 Open app"),
-        web_app=WebAppInfo(url=WEBAPP_URL)
-    )
-    await target.answer(
-        _tt(lang,
-            "✅ <b>Готово!</b> Твой конфиг доступен в приложении 👇",
-            "✅ <b>Done!</b> Your config is available in the app 👇"),
-        reply_markup=kb.as_markup()
-    )
+    if WEBAPP_URL:
+        kb = InlineKeyboardBuilder()
+        kb.button(
+            text=_tt(lang, "📲 Открыть мини апп", "📲 Open app"),
+            web_app=WebAppInfo(url=WEBAPP_URL)
+        )
+        await target.answer(
+            _tt(lang,
+                "✅ <b>Готово!</b> Ссылка выше. Также всё в приложении 👇",
+                "✅ <b>Done!</b> Link above. Also available in the app 👇"),
+            reply_markup=kb.as_markup()
+        )
+    else:
+        await target.answer(_tt(lang, "✅ <b>Готово!</b>", "✅ <b>Done!</b>"))
 
     if order.get("period") == "trial":
         await db.mark_trial_used(user_id)
@@ -2116,36 +2139,32 @@ def _vless_fits_inline(text: str) -> bool:
 
 
 async def _send_vless_config_to(bot: Bot, user_id: int, cfg: dict, exp, lang: str = "ru"):
-    region = cfg["region"]
-    text = cfg["config_text"]
-    caption = _vless_caption(region, exp, 1, 1, lang)
-    await bot.send_message(user_id, f"{caption}\n\n{_vless_howto(lang)}")
-    if _vless_fits_inline(text):
-        await bot.send_message(user_id, f"{_vless_copy_hint(lang)}\n<code>{_html.escape(text)}</code>")
-    else:
-        filename = f"{texts.region_slug(region)}_{cfg['id']}.json"
-        await bot.send_document(user_id, BufferedInputFile(text.encode(), filename=filename),
-                                caption=_vless_copy_hint(lang))
+    """Выдача пака конкретному user_id через Bot API."""
+    class _T:
+        async def answer(self, *a, **kw):
+            return await bot.send_message(user_id, *a, **kw)
+        async def answer_document(self, document, caption=None, **kw):
+            return await bot.send_document(user_id, document, caption=caption, **kw)
+        async def answer_video(self, video, caption=None, **kw):
+            return await bot.send_video(user_id, video, caption=caption, **kw)
+    from pack_delivery import send_pack
+    await send_pack(_T(), cfg, exp, 1, 1, lang)
 
 
 async def _send_vless_config(target: Message, cfg: dict, expires, idx, total, lang="ru"):
-    region = cfg["region"]
-    text = cfg["config_text"]
-    caption = _vless_caption(region, expires, idx, total, lang)
-    await target.answer(f"{caption}\n\n{_vless_howto(lang)}")
-    if _vless_fits_inline(text):
-        await target.answer(f"{_vless_copy_hint(lang)}\n<code>{_html.escape(text)}</code>")
-    else:
-        filename = f"{texts.region_slug(region)}_{cfg['id']}.json"
-        await target.answer_document(BufferedInputFile(text.encode(), filename=filename),
-                                     caption=_vless_copy_hint(lang))
-    # Видео-инструкция по подключению
+    """Выдача пака: ссылка Remnawave / Happ / INCY (или JSON fallback)."""
+    from pack_delivery import send_pack
+    await send_pack(target, cfg, expires, idx, total, lang)
+    # Видео-инструкция (если задана)
     from config import CONNECT_VIDEO_FILE_ID
     if CONNECT_VIDEO_FILE_ID:
         caption_vid = _tt(lang,
             "📹 Видео-инструкция по подключению через happ",
             "📹 Video guide: how to connect via happ")
-        await target.answer_video(CONNECT_VIDEO_FILE_ID, caption=caption_vid)
+        try:
+            await target.answer_video(CONNECT_VIDEO_FILE_ID, caption=caption_vid)
+        except Exception:
+            pass
 
                                      
 
@@ -2187,6 +2206,9 @@ async def send_config_to(bot: Bot, user_id: int, cfg: dict, lang: str = "ru"):
 
         async def answer_photo(self, photo, caption=None, **kw):
             return await bot.send_photo(user_id, photo, caption=caption, **kw)
+
+        async def answer_video(self, video, caption=None, **kw):
+            return await bot.send_video(user_id, video, caption=caption, **kw)
 
     target = _DirectTarget()
     try:
