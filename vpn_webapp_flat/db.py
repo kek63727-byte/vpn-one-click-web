@@ -2162,3 +2162,94 @@ async def manual_replace_config(old_id, config_text) -> dict | None:
         new = dict(await cur.fetchone())
         new["old_source"] = old.get("source")
         return new
+
+# ========== ВСТАВИТЬ В КОНЕЦ db.py ==========
+# Нужны уже определённые: DB_PATH, aiosqlite, iso, now
+
+async def add_vless_or_link(region, config_text, source=None, is_trial=False):
+    """VLESS JSON или https-ссылка → free на складе. Возвращает (id|None, status)."""
+    t = (config_text or "").strip()
+    if not t:
+        return None, "empty"
+    is_link = t.startswith("http://") or t.startswith("https://")
+    if not is_link:
+        try:
+            from utils import is_valid_vless
+            if not is_valid_vless(t):
+                return None, "invalid"
+        except Exception:
+            if not (t.startswith("{") or t.startswith("vless://")):
+                return None, "invalid"
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "INSERT INTO configs(region, config_text, is_premium, is_trial, status, config_type, source, created_at) "
+            "VALUES(?,?,0,?,'free','vless',?,?)",
+            (region, t, 1 if is_trial else 0, source, iso(now())),
+        )
+        await db.execute(
+            "INSERT INTO region_state(region, low_notified, empty_notified) VALUES(?,0,0) "
+            "ON CONFLICT(region) DO UPDATE SET low_notified=0, empty_notified=0",
+            (region,),
+        )
+        await db.commit()
+        return cur.lastrowid, "ok"
+
+
+async def reserve_pack(n, user_id, region="DEFAULT"):
+    """Резерв N free vless. region='DEFAULT' → PACK_REGION; None → любой vless."""
+    try:
+        from config import PACK_REGION
+    except Exception:
+        PACK_REGION = "Pack"
+    if region == "DEFAULT":
+        region = PACK_REGION
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute("BEGIN IMMEDIATE")
+        if region:
+            cur = await db.execute(
+                "SELECT * FROM configs WHERE status='free' AND is_trial=0 AND config_type='vless' "
+                "AND region=? ORDER BY id LIMIT ?",
+                (region, n),
+            )
+        else:
+            cur = await db.execute(
+                "SELECT * FROM configs WHERE status='free' AND is_trial=0 AND config_type='vless' "
+                "ORDER BY id LIMIT ?",
+                (n,),
+            )
+        rows = [dict(r) for r in await cur.fetchall()]
+        if len(rows) < n:
+            await db.execute("ROLLBACK")
+            return None
+        ids = [r["id"] for r in rows]
+        marks = ",".join("?" * len(ids))
+        await db.execute(
+            f"UPDATE configs SET status='reserved', user_id=?, reserved_at=? WHERE id IN ({marks})",
+            (user_id, iso(now()), *ids),
+        )
+        await db.commit()
+        return rows
+
+
+async def add_sold_subscription_link(
+    user_id, subscription_url, *, plan, period, days, region="Pack",
+    source="remnawave", external_id=None,
+):
+    """Сохраняет subscription URL как уже sold-конфиг."""
+    from datetime import timedelta
+    exp = now() + timedelta(days=max(1, int(days)))
+    src = f"{source}:{external_id}" if external_id else source
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "INSERT INTO configs(region, config_text, is_premium, is_trial, status, config_type, "
+            "user_id, plan, period, source, created_at, sold_at, expires_at) "
+            "VALUES(?,?,0,0,'sold','vless',?,?,?,?,?,?,?)",
+            (region, subscription_url, user_id, plan, period, src, iso(now()), iso(now()), iso(exp)),
+        )
+        await db.commit()
+        cid = cur.lastrowid
+        db.row_factory = aiosqlite.Row
+        row = await (await db.execute("SELECT * FROM configs WHERE id=?", (cid,))).fetchone()
+        return dict(row)
+
