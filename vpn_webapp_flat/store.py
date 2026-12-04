@@ -65,9 +65,9 @@ _PROMO_FILE = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "promo
 
 # ══════ РУЧНАЯ НАСТРОЙКА АКЦИИ — меняй только эти 4 строки ══════
 PROMO = {
-    "enabled": True,               # True — акция включена, False — выключена
-    "plan": "ultimate",            # standard / premium / ultimate
-    "period": "year",              # month / 3month / 6month / year
+    "enabled": False,              # акция выключена
+    "plan": "ultimate",
+    "period": "year",
     "prices": {"4": 799},
 }
 # ══════════════════════════════════════════════════════════════
