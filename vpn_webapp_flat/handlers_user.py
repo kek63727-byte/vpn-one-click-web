@@ -1900,97 +1900,142 @@ async def on_paid(message: Message, bot: Bot):
 
 # ============ ВЫДАЧА ============
 
-async def _fulfill(target: Message, user_id: int, order: dict, bot: Bot, paid_money: bool, lang: str = "ru", source: str = "bot"):
+async def _fulfill(target: Message, user_id: int, order: dict, bot: Bot,
+                   paid_money: bool = False, lang: str = "ru", source: str = "bot"):
+    """
+    После оплаты:
+    1) Ставим paid, логи, скидки/реф-баланс.
+    2) Если в заказе уже есть config_ids (продление) — продлеваем их.
+    3) Иначе новая покупка → simple_fulfill (ссылка со склада или ручная админом).
+    """
     await db.set_order_status(order["id"], "paid")
 
-    await db.log_event(user_id, "order_paid", amount=order.get("rub"),
-                        meta={"plan": order.get("plan"), "devices": order.get("devices"),
-                              "period": order.get("period"), "region": order.get("region"),
-                              "order_id": order.get("id"), "discount": order.get("discount")},
-                        source=source)
+    await db.log_event(
+        user_id, "order_paid",
+        amount=order.get("rub"),
+        meta={
+            "plan": order.get("plan"),
+            "devices": order.get("devices"),
+            "period": order.get("period"),
+            "region": order.get("region"),
+            "order_id": order.get("id"),
+            "discount": order.get("discount"),
+        },
+        source=source,
+    )
 
     if order.get("discount", 0) > 0:
-        await db.use_ref_balance(user_id, order["discount"])
+        try:
+            await db.use_ref_balance(user_id, order["discount"])
+        except Exception:
+            pass
 
-    config_ids = [int(x) for x in order["config_ids"].split(",") if x]
-    total = len(config_ids)
+    # --- config_ids из заказа ---
+    raw = order.get("config_ids") or ""
+    if isinstance(raw, list):
+        config_ids = [int(x) for x in raw if x]
+    else:
+        config_ids = [int(x) for x in str(raw).split(",") if x.strip()]
 
-    # Слот-заказ (многоустройственный тариф): конфигов нет — выдаём подписку со слотами,
-    # устройства клиент активирует по одному в «Мои подключения».
-    if total == 0:
-        sub_id = await db.create_subscription(
-            user_id,
-            order["plan"],
-            order["devices"],
-            order["period"]
-        )
-        await target.answer(
-            texts.sub_created(order["devices"], lang),
-            reply_markup=main_menu_kb(lang)
-        )
+    period = order.get("period") or "month"
+    days = int(PERIOD_DAYS.get(period, 30))
+    plan = order.get("plan") or "standard"
+    devices = int(order.get("devices") or 1)
+    amount = int(order.get("rub") or 0)
+
+    # ========== ПРОДЛЕНИЕ (уже есть конфиги) ==========
+    if config_ids:
+        last_exp = None
+        sold_cfgs = []
+        for cid in config_ids:
+            try:
+                expires = await db.extend_config(cid, days)
+                last_exp = expires
+            except Exception:
+                try:
+                    expires = await db.mark_sold(cid, user_id, plan, period)
+                    last_exp = expires
+                except Exception:
+                    expires = None
+            cfg = await db.get_config(cid)
+            if cfg:
+                sold_cfgs.append((cfg, expires))
+
+        for idx, (cfg, exp) in enumerate(sold_cfgs, start=1):
+            try:
+                await _send_config(
+                    target, cfg,
+                    exp or last_exp or datetime.utcnow(),
+                    idx, len(sold_cfgs), lang,
+                )
+            except Exception:
+                log.exception("send config %s", cfg.get("id"))
+
+        try:
+            await target.answer(
+                _tt(lang,
+                    f"✅ Подписка продлена на <b>{days}</b> дн.",
+                    f"✅ Subscription extended by <b>{days}</b> days.")
+            )
+        except Exception:
+            pass
+
+        if order.get("period") == "trial":
+            await db.mark_trial_used(user_id)
+
+        applied, _region = await db.apply_bonus(user_id)
+        if applied:
+            try:
+                await target.answer(
+                    _tt(lang,
+                        f"🎁 К подписке добавлено <b>{applied}</b> бонусных дней!",
+                        f"🎁 <b>{applied}</b> bonus days added!")
+                )
+            except Exception:
+                pass
 
         if paid_money:
             if order.get("promo"):
                 await _consume_promo(order["promo"], user_id)
-            await _reward_referrer(user_id, order["full_rub"], bot)
+            await _reward_referrer(user_id, order.get("full_rub") or amount, bot)
             await _sales_log(bot, user_id, order)
+        return {"mode": "renew", "config_ids": config_ids}
 
-        return
+    # ========== НОВАЯ ПОКУПКА → склад ссылок / админ вручную ==========
+    from simple_fulfill import fulfill_after_payment
 
-    last_exp = None
-    sold_cfgs = []
-    for idx, cid in enumerate(config_ids, start=1):
-        expires = await db.mark_sold(cid, user_id, order["plan"], order["period"])
-        last_exp = expires
-        cfg = await db.get_config(cid)
-        if cfg:
-            sold_cfgs.append((cfg, expires))
-
-    # Выдача ссылок / конфигов в чат
-    for idx, (cfg, exp) in enumerate(sold_cfgs, start=1):
-        try:
-            await _send_config(target, cfg, exp or last_exp or datetime.utcnow(), idx, len(sold_cfgs), lang)
-        except Exception:
-            log.exception("send config %s", cfg.get("id"))
-
-    from config import WEBAPP_URL
-    from aiogram.utils.keyboard import InlineKeyboardBuilder
-    from aiogram.types import WebAppInfo
-    if WEBAPP_URL:
-        kb = InlineKeyboardBuilder()
-        kb.button(
-            text=_tt(lang, "📲 Открыть мини апп", "📲 Open app"),
-            web_app=WebAppInfo(url=WEBAPP_URL)
-        )
-        await target.answer(
-            _tt(lang,
-                "✅ <b>Готово!</b> Ссылка выше. Также всё в приложении 👇",
-                "✅ <b>Done!</b> Link above. Also available in the app 👇"),
-            reply_markup=kb.as_markup()
-        )
-    else:
-        await target.answer(_tt(lang, "✅ <b>Готово!</b>", "✅ <b>Done!</b>"))
+    result = await fulfill_after_payment(
+        bot,
+        user_id=user_id,
+        plan=plan,
+        devices=devices,
+        period=period,
+        amount_rub=amount,
+        order_id=order.get("id"),
+        lang=lang,
+    )
 
     if order.get("period") == "trial":
         await db.mark_trial_used(user_id)
 
-    applied, _region = await db.apply_bonus(user_id)
-
-    if applied:
-        await target.answer(
-            _tt(
-                lang,
-                f"🎁 К твоей подписке добавлено <b>{applied}</b> бонусных дней!",
-                f"🎁 <b>{applied}</b> bonus days added to your subscription!"
+    try:
+        applied, _region = await db.apply_bonus(user_id)
+        if applied:
+            await target.answer(
+                _tt(lang,
+                    f"🎁 К подписке добавлено <b>{applied}</b> бонусных дней!",
+                    f"🎁 <b>{applied}</b> bonus days added!")
             )
-        )
+    except Exception:
+        pass
 
     if paid_money:
         if order.get("promo"):
             await _consume_promo(order["promo"], user_id)
-        await _reward_referrer(user_id, order["full_rub"], bot)
+        await _reward_referrer(user_id, order.get("full_rub") or amount, bot)
         await _sales_log(bot, user_id, order)
 
+    return result
 
 async def _reward_referrer(buyer_id: int, full_rub: int, bot: Bot):
     buyer = await db.get_user(buyer_id)
