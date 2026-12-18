@@ -79,6 +79,14 @@ class ReportReply(StatesGroup):
     waiting = State()
 
 
+class ManualFulfill(StatesGroup):
+    waiting = State()
+
+
+class AddLinks(StatesGroup):
+    waiting = State()
+
+
 # ============ ПАНЕЛЬ ============
 
 def panel_kb():
@@ -102,6 +110,7 @@ def panel_kb():
     kb.button(text="🧪 A/B", callback_data="ap:ab")
     kb.button(text="📦 Закупки", callback_data="ap:restock")
     kb.button(text="🔄 Обновить", callback_data="ap:home")
+    kb.button(text="🔗 Склад ссылок", callback_data="ap:links")
     kb.adjust(2, 2, 2, 2, 2, 2, 2, 2, 2, 1)
     return kb.as_markup()
 
@@ -2405,3 +2414,110 @@ async def cb_rep_back(call: CallbackQuery):
     kb.adjust(2, 1)
     await call.message.edit_reply_markup(reply_markup=kb.as_markup())
     await call.answer()
+
+# ============ РУЧНАЯ ВЫДАЧА ССЫЛКИ (склад пуст) ============
+
+@router.callback_query(F.data.startswith("mfulfill:"))
+async def cb_manual_fulfill(call: CallbackQuery, state: FSMContext):
+    pid = int(call.data.split(":")[1])
+    pend = await db.get_pending_fulfill(pid)
+    if not pend or pend["status"] != "waiting":
+        await call.answer("Заявка уже закрыта / не найдена", show_alert=True)
+        return
+    await state.set_state(ManualFulfill.waiting)
+    await state.update_data(pending_id=pid)
+    await call.message.answer(
+        f"📤 Ручная выдача #{pid}\n"
+        f"Клиент: <code>{pend['user_id']}</code>\n"
+        f"Нужно ссылок: <b>{pend['devices']}</b>\n\n"
+        f"Пришли <b>https-ссылку</b> (по одной на сообщение).\n"
+        f"/cancel — отмена."
+    )
+    await call.answer()
+
+
+@router.message(ManualFulfill.waiting, Command("cancel"))
+async def mf_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("❌ Отменено.")
+
+
+@router.message(ManualFulfill.waiting, F.text)
+async def mf_link(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    pid = data.get("pending_id")
+    pend = await db.get_pending_fulfill(pid)
+    if not pend or pend["status"] != "waiting":
+        await state.clear()
+        await message.answer("Заявка уже закрыта.")
+        return
+
+    url = (message.text or "").strip()
+    if not (url.startswith("http://") or url.startswith("https://")):
+        await message.answer("Нужна https-ссылка. Ещё раз или /cancel.")
+        return
+
+    from datetime import timedelta
+    days = int(PERIOD_DAYS.get(pend["period"], 30))
+    async with __import__("aiosqlite").connect(db.DB_PATH) as dbx:
+        dbx.row_factory = __import__("aiosqlite").Row
+        exp = db.now() + timedelta(days=days)
+        cur = await dbx.execute(
+            "INSERT INTO configs(region, config_text, is_premium, is_trial, status, config_type, "
+            "user_id, plan, period, source, created_at, sold_at, expires_at) "
+            "VALUES('Pack',?,0,0,'sold','vless',?,?,?,?,?,?,?)",
+            (
+                url, pend["user_id"], pend["plan"], pend["period"], "manual_admin",
+                db.iso(db.now()), db.iso(db.now()), db.iso(exp),
+            ),
+        )
+        await dbx.commit()
+        cid = cur.lastrowid
+        row = await (await dbx.execute("SELECT * FROM configs WHERE id=?", (cid,))).fetchone()
+        cfg = dict(row)
+
+    await db.set_pending_fulfilled(pid, cid)
+
+    from simple_fulfill import deliver_link_to_user
+    lang = await db.get_lang(pend["user_id"])
+    try:
+        await deliver_link_to_user(bot, pend["user_id"], cfg, lang)
+        await message.answer(f"✅ Ссылка отправлена клиенту <code>{pend['user_id']}</code>.")
+    except Exception as e:
+        await message.answer(f"Ссылка сохранена, но отправка клиенту упала: {e}")
+
+    await state.clear()
+
+
+# ============ СКЛАД ССЫЛОК ============
+
+@router.callback_query(F.data == "ap:links")
+async def ap_links(call: CallbackQuery, state: FSMContext):
+    n = await db.free_link_count()
+    await state.set_state(AddLinks.waiting)
+    await call.message.edit_text(
+        f"🔗 <b>Склад ссылок</b>\nСвободно: <b>{n}</b>\n\n"
+        f"Присылай https-ссылки (по одной в сообщении).\n"
+        f"/done — закончить · /cancel — отмена.",
+        reply_markup=back_kb(),
+    )
+    await call.answer()
+
+
+@router.message(AddLinks.waiting, Command("done"))
+@router.message(AddLinks.waiting, Command("cancel"))
+async def links_done(message: Message, state: FSMContext):
+    await state.clear()
+    n = await db.free_link_count()
+    await message.answer(f"✅ Готово. Свободных ссылок: <b>{n}</b>", reply_markup=panel_kb())
+
+
+@router.message(AddLinks.waiting, F.text, ~F.text.startswith("/"))
+async def links_add(message: Message, state: FSMContext):
+    url = message.text.strip()
+    try:
+        await db.add_link_stock(url, source="admin")
+        n = await db.free_link_count()
+        await message.answer(f"➕ Добавлено. Свободно: <b>{n}</b>")
+    except Exception:
+        await message.answer("❌ Нужна валидная https-ссылка.")
