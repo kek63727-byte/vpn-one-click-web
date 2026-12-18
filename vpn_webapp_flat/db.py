@@ -2253,3 +2253,117 @@ async def add_sold_subscription_link(
         row = await (await db.execute("SELECT * FROM configs WHERE id=?", (cid,))).fetchone()
         return dict(row)
 
+# ========== ВСТАВИТЬ В КОНЕЦ db.py ==========
+# Склад ссылок + очередь ручной выдачи
+
+async def add_link_stock(url: str, source: str | None = None) -> int:
+    """Добавить готовую ссылку (https) на склад."""
+    t = (url or "").strip()
+    if not t or not (t.startswith("http://") or t.startswith("https://")):
+        raise ValueError("bad_url")
+    async with aiosqlite.connect(DB_PATH) as dbx:
+        cur = await dbx.execute(
+            "INSERT INTO configs(region, config_text, is_premium, is_trial, status, config_type, source, created_at) "
+            "VALUES(?,?,0,0,'free','vless',?,?)",
+            ("Pack", t, source, iso(now())),
+        )
+        await dbx.commit()
+        return cur.lastrowid
+
+
+async def free_link_count() -> int:
+    async with aiosqlite.connect(DB_PATH) as dbx:
+        cur = await dbx.execute(
+            "SELECT COUNT(*) FROM configs WHERE status='free' AND is_trial=0 AND config_type='vless'"
+        )
+        return (await cur.fetchone())[0]
+
+
+async def take_one_free_link(user_id: int) -> dict | None:
+    """Забрать одну free-ссылку со склада и пометить reserved."""
+    async with aiosqlite.connect(DB_PATH) as dbx:
+        dbx.row_factory = aiosqlite.Row
+        await dbx.execute("BEGIN IMMEDIATE")
+        cur = await dbx.execute(
+            "SELECT * FROM configs WHERE status='free' AND is_trial=0 AND config_type='vless' "
+            "ORDER BY id LIMIT 1"
+        )
+        row = await cur.fetchone()
+        if not row:
+            await dbx.execute("ROLLBACK")
+            return None
+        row = dict(row)
+        await dbx.execute(
+            "UPDATE configs SET status='reserved', user_id=?, reserved_at=? WHERE id=?",
+            (user_id, iso(now()), row["id"]),
+        )
+        await dbx.commit()
+        return row
+
+
+async def mark_link_sold(config_id: int, user_id: int, plan: str, period: str, days: int) -> dict | None:
+    exp = now() + timedelta(days=max(1, int(days)))
+    async with aiosqlite.connect(DB_PATH) as dbx:
+        dbx.row_factory = aiosqlite.Row
+        await dbx.execute(
+            "UPDATE configs SET status='sold', user_id=?, plan=?, period=?, sold_at=?, expires_at=? "
+            "WHERE id=?",
+            (user_id, plan, period, iso(now()), iso(exp), config_id),
+        )
+        await dbx.commit()
+        cur = await dbx.execute("SELECT * FROM configs WHERE id=?", (config_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def ensure_pending_fulfill_table():
+    async with aiosqlite.connect(DB_PATH) as dbx:
+        await dbx.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pending_fulfill (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                order_id INTEGER,
+                plan TEXT,
+                devices INTEGER,
+                period TEXT,
+                amount_rub INTEGER,
+                status TEXT NOT NULL DEFAULT 'waiting',
+                created_at TEXT NOT NULL,
+                fulfilled_at TEXT,
+                config_id INTEGER
+            )
+            """
+        )
+        await dbx.commit()
+
+
+async def create_pending_fulfill(user_id: int, order_id: int | None, plan: str,
+                                 devices: int, period: str, amount_rub: int) -> int:
+    await ensure_pending_fulfill_table()
+    async with aiosqlite.connect(DB_PATH) as dbx:
+        cur = await dbx.execute(
+            "INSERT INTO pending_fulfill(user_id, order_id, plan, devices, period, amount_rub, status, created_at) "
+            "VALUES(?,?,?,?,?,?,'waiting',?)",
+            (user_id, order_id, plan, devices, period, amount_rub, iso(now())),
+        )
+        await dbx.commit()
+        return cur.lastrowid
+
+
+async def get_pending_fulfill(pid: int) -> dict | None:
+    await ensure_pending_fulfill_table()
+    async with aiosqlite.connect(DB_PATH) as dbx:
+        dbx.row_factory = aiosqlite.Row
+        cur = await dbx.execute("SELECT * FROM pending_fulfill WHERE id=?", (pid,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+
+async def set_pending_fulfilled(pid: int, config_id: int):
+    async with aiosqlite.connect(DB_PATH) as dbx:
+        await dbx.execute(
+            "UPDATE pending_fulfill SET status='done', config_id=?, fulfilled_at=? WHERE id=?",
+            (config_id, iso(now()), pid),
+        )
+        await dbx.commit()
