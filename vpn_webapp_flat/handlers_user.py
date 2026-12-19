@@ -126,6 +126,61 @@ async def _consume_promo(code, user_id):
     await db.use_promo(code)
     await db.record_promo_redemption(code, user_id)
 
+async def _start_paid_trial(target, bot: Bot, user_id: int, lang: str):
+    """Платный триал за PROMO_TRIAL_PRICE ₽ без выбора страны."""
+    plan = "standard"
+    devices = 1
+    period = "trial"
+    to_pay = int(PROMO_TRIAL_PRICE)
+    region = "Pack"
+
+    u = await db.get_user(user_id)
+    if u and u.get("trial_used"):
+        rate = await _rate(lang)
+        try:
+            await target.answer(texts.trial_used(lang), reply_markup=plans_kb(lang, rate))
+        except Exception:
+            try:
+                await target.edit_text(texts.trial_used(lang), reply_markup=plans_kb(lang, rate))
+            except Exception:
+                pass
+        return
+
+    order_id = await db.create_order(
+        user_id, plan, devices, period, region,
+        [],
+        to_pay, 0, to_pay,
+    )
+    order = await db.get_order(order_id)
+    if not order:
+        try:
+            await target.answer(_tt(lang, "Не удалось создать заказ.", "Couldn't create order."))
+        except Exception:
+            pass
+        return
+
+    text = _tt(
+        lang,
+        f"🎁 <b>Пробный доступ</b>\n\n"
+        f"Стоимость: <b>{to_pay} ₽</b>\n"
+        f"Срок: <b>{TRIAL_DAYS} дн.</b>\n\n"
+        f"После оплаты ссылка придёт <b>в этот чат</b> "
+        f"(сразу или в течение ~15 минут).",
+        f"🎁 <b>Trial access</b>\n\n"
+        f"Price: <b>{to_pay} ₽</b>\n"
+        f"Duration: <b>{TRIAL_DAYS} days</b>\n\n"
+        f"After payment the link will arrive in this chat.",
+    )
+    try:
+        await target.answer(text)
+    except Exception:
+        try:
+            await target.edit_text(text)
+        except Exception:
+            pass
+
+    await _offer_payment(target, bot, user_id, order_id, lang)
+
 
 async def _notify_admins(bot: Bot, text: str, reply_markup=None):
     """Шлёт уведомление всем админам + в лог-канал (если задан в .env)."""
@@ -208,17 +263,8 @@ async def cmd_start(message: Message, command: CommandObject, bot: Bot):
         if not await _trial_sub_ok(bot, message.from_user.id):
             await message.answer(texts.trial_need_sub(lang=lang), reply_markup=_trial_sub_kb(lang))
             return
-        regions = await db.trial_regions()
-        if regions:
-            await message.answer(texts.trial_promo_intro(PROMO_TRIAL_PRICE, lang),
-                                 reply_markup=trial_promo_locations_kb(regions, lang))
-            return
-
-    if args == "buy":
-        await message.answer(_tt(lang, "🛒 <b>Выбери тариф:</b>", "🛒 <b>Choose a plan:</b>"),
-                             reply_markup=plans_kb(lang, rate))
+        await _start_paid_trial(message, bot, message.from_user.id, lang)
         return
-
     await message.answer(texts.welcome(lang), reply_markup=main_menu_kb(lang))
 
 _CAPTCHA_EMOJIS = ["🐶", "🐱", "🦊", "🐰", "🐼", "🐨", "🦁", "🐸", "🐵", "🦄"]
@@ -818,28 +864,19 @@ async def cb_chanbonus(call: CallbackQuery, bot: Bot):
 @router.callback_query(F.data == "trial")
 async def cb_trial(call: CallbackQuery, bot: Bot):
     lang = await _lang(call.from_user.id)
-    rate = await _rate(lang)
+    await call.answer()
     user = await db.get_user(call.from_user.id)
-    if user and user["trial_used"]:
-        await _edit(call, texts.trial_used(lang), plans_kb(lang, rate))
-        await call.answer()
+    if user and user.get("trial_used"):
+        rate = await _rate(lang)
+        await call.message.answer(texts.trial_used(lang), reply_markup=plans_kb(lang, rate))
         return
     if not await _trial_sub_ok(bot, call.from_user.id):
-        await _edit(call, texts.trial_need_sub(lang=lang), _trial_sub_kb(lang))
-        await call.answer()
+        await call.message.answer(
+            texts.trial_need_sub(lang=lang),
+            reply_markup=_trial_sub_kb(lang),
+        )
         return
-    regions = await db.trial_regions()
-    if regions:
-        await _edit(call, texts.trial_intro(lang), trial_locations_kb(regions, lang))
-        await call.answer()
-        return
-    applied, region = await db.extend_active(call.from_user.id, TRIAL_DAYS)
-    if applied:
-        await db.mark_trial_used(call.from_user.id)
-        await _edit(call, texts.trial_busy_bonus(texts.region_name(region, lang), TRIAL_DAYS, lang), back_to_menu_kb(lang))
-    else:
-        await _edit(call, texts.trial_busy(lang), plans_kb(lang, rate))
-    await call.answer()
+    await _start_paid_trial(call.message, bot, call.from_user.id, lang)
 
 @router.callback_query(F.data == "trialcheck")
 async def cb_trial_check(call: CallbackQuery, bot: Bot):
@@ -939,14 +976,10 @@ async def cb_trialpromo(call: CallbackQuery, bot: Bot):
         await _edit(call, texts.trial_need_sub(lang=lang), _trial_sub_kb(lang))
         await call.answer()
         return
-    regions = await db.trial_regions()
-    if regions:
-        await _edit(call, texts.trial_promo_intro(PROMO_TRIAL_PRICE, lang),
-                    trial_promo_locations_kb(regions, lang))
-        await call.answer()
-        return
-    await call.answer(_tt(lang, "😔 Сервера пока не готовы.", "😔 No servers ready yet."), show_alert=True)
-    
+    await call.answer()
+    await _start_paid_trial(call.message, bot, call.from_user.id, lang)
+
+
 @router.callback_query(F.data == "trialpromocheck")
 async def cb_trialpromo_check(call: CallbackQuery, bot: Bot):
     lang = await _lang(call.from_user.id)
@@ -959,45 +992,10 @@ async def cb_trialpromo_check(call: CallbackQuery, bot: Bot):
     if user and user["trial_used"]:
         await _edit(call, texts.trial_used(lang), plans_kb(lang, rate))
         return
-    regions = await db.trial_regions()
-    if not regions:
-        await call.message.answer(_tt(lang, "😔 Сервера пока не готовы.", "😔 No servers ready yet."))
-        return
-    await _edit(call, texts.trial_promo_intro(PROMO_TRIAL_PRICE, lang), trial_promo_locations_kb(regions, lang))
+    await _start_paid_trial(call.message, bot, call.from_user.id, lang)
 
-@router.callback_query(F.data.startswith("trialpromoloc:"))
-async def cb_trialpromoloc(call: CallbackQuery, bot: Bot):
-    lang = await _lang(call.from_user.id)
-    region = call.data.split(":", 1)[1]
 
-    if not await _trial_sub_ok(bot, call.from_user.id):
-        await call.answer(_tt(lang, "Сначала подпишись на канал.", "Please subscribe to the channel first."), show_alert=True)
-        return
-
-    user = await db.get_user(call.from_user.id)
-    if user and user["trial_used"]:
-        await call.answer(_tt(lang, "Пробный период уже использован.", "Trial already used."), show_alert=True)
-        return
-
-    reserved = await db.reserve_trial(region, call.from_user.id)
-    if not reserved:
-        await call.answer(_tt(lang, "😔 Сервер закончился, выбери другой.", "😔 Out of stock, pick another."), show_alert=True)
-        return
-
-    config_ids = [c["id"] for c in reserved]
-    order_id = await db.create_order(
-        call.from_user.id, "standard", 1, "trial", region, config_ids,
-        PROMO_TRIAL_PRICE, 0, PROMO_TRIAL_PRICE,
-    )
-    await call.answer()
-    await call.message.answer(
-        _tt(lang, f"✨ <b>Пробный доступ на 3 дня</b>\n{texts.LINE}\n"
-                  f"📍 {texts.region_name(region, lang)}\n💰 К оплате: <b>{PROMO_TRIAL_PRICE} ₽</b>",
-            f"✨ <b>3-day trial</b>\n{texts.LINE}\n"
-            f"📍 {texts.region_name(region, lang)}\n💰 To pay: <b>{PROMO_TRIAL_PRICE} ₽</b>")
-    )
-    order = await db.get_order(order_id)
-    await _do_payment(call.message, bot, call.from_user.id, order, "sbp", lang)
+# trialpromoloc больше не нужен — страну не выбираем
 # ============ БАЛАНС ============
 
 @router.callback_query(F.data == "balance")
