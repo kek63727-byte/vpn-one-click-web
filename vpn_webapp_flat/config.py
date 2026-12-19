@@ -87,8 +87,8 @@ PRIME_PLAN = os.getenv("PRIME_PLAN", "ultimate")
 PRIME_DEVICES = int(os.getenv("PRIME_DEVICES", "5"))
 # Цены по периодам. Можно покупать на месяц или на год — каждый со своей ценой.
 PRIME_PRICES = {
-    "month": int(os.getenv("PRIME_PRICE_MONTH", "890")),
-    "year": int(os.getenv("PRIME_PRICE_YEAR", "2490")),
+    "month": int(os.getenv("PRIME_PRICE_MONTH", "1190")),
+    "year": int(os.getenv("PRIME_PRICE_YEAR", "3490")),
 }
 # Какой период предлагать по умолчанию / в кнопках, если нужен один период.
 PRIME_PERIOD = os.getenv("PRIME_PERIOD", "year")
