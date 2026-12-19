@@ -45,7 +45,7 @@ import store
 import payments as pay
 import handlers_user
 import admin_api
-import team_api          # ← добавить эту строку
+import team_api
 
 from config import (
     ADMIN_IDS,
@@ -306,8 +306,7 @@ async def api_me(request):
 
 
 async def _pick_region(plan: str) -> tuple[str, bool] | None:
-    """Автовыбор региона («Авто» в мини-аппе): берём первый по каталогу
-    регион нужного уровня доступа, в котором реально есть свободные конфиги."""
+    """Автовыбор региона: сначала классический сток по каталогу, иначе Pack (vless-ссылки)."""
     premium_ok = PLANS[plan]["premium_access"]
     free_by_region = await db.free_counts_by_region()
     for region, is_premium in store.CATALOG:
@@ -315,6 +314,23 @@ async def _pick_region(plan: str) -> tuple[str, bool] | None:
             continue
         if free_by_region.get(region, 0) > 0:
             return region, is_premium
+    # Режим пака / склад ссылок
+    try:
+        n = await db.free_link_count()
+        if n > 0:
+            try:
+                from config import PACK_REGION
+                return (PACK_REGION or "Pack"), False
+            except Exception:
+                return "Pack", False
+    except Exception:
+        pass
+    try:
+        from config import PACK_REGION, SKIP_LOCATION_PICK
+        if SKIP_LOCATION_PICK:
+            return (PACK_REGION or "Pack"), False
+    except Exception:
+        pass
     return None
 
 
@@ -322,9 +338,8 @@ async def _pick_region(plan: str) -> tuple[str, bool] | None:
 async def api_create_payment(request):
     """Покупка тарифа — ТОЛЬКО с внутреннего баланса.
 
-    Если баланса не хватает — возвращаем need_topup и НИКАКОГО перехода на
-    внешние платёжки (Lava/крипта/Stars) для оплаты тарифа больше нет.
-    Пополнить баланс пользователь может только через отдельный /topup.
+    При SKIP_LOCATION_PICK / пустом region — пак (region=Pack), без ошибки no_region.
+    Если баланса не хватает — need_topup. Пополнить — через /topup (СБП/карта).
     """
     auth = await _auth(request)
     if not auth:
@@ -334,7 +349,7 @@ async def api_create_payment(request):
 
     plan = body.get("tariff")
     period = body.get("period")
-    region = body.get("region")
+    region = (body.get("region") or "").strip()
     try:
         devices = int(body.get("devices", 1))
     except (TypeError, ValueError):
@@ -343,30 +358,38 @@ async def api_create_payment(request):
     if plan not in PLANS or (devices, period) not in PLANS[plan]["prices"]:
         return web.json_response({"error": "bad_plan"}, status=400)
 
-    # Отдельная акция (store.PROMO) — если план/период/устройства совпадают,
-    # берём акционную цену и НЕ привязываемся к одному региону: выдаём
-    # случайные свободные конфиги из разных стран, минуя выбор региона.
+    try:
+        from config import SKIP_LOCATION_PICK, PACK_REGION
+        skip_loc = bool(SKIP_LOCATION_PICK)
+        pack_region = PACK_REGION or "Pack"
+    except Exception:
+        skip_loc = False
+        pack_region = "Pack"
+
     promo_price = store.get_promo_price(plan, devices, period)
     is_promo = promo_price is not None
 
-    if not is_promo:
-        if not region:
-            picked = await _pick_region(plan)
-            if not picked:
-                return web.json_response({"error": "no_region"}, status=400)
-            region, _ = picked
-        elif store.is_premium_region(region) and not PLANS[plan]["premium_access"]:
-            return web.json_response({"error": "region_locked"}, status=400)
+    # Нормализуем "Авто" / пустой регион
+    if region.lower() in ("", "auto", "авто", "any", "pack"):
+        region = ""
+
+    if is_promo:
+        pass  # регион выберется при reserve_random
+    elif skip_loc:
+        region = pack_region
+    elif not region:
+        picked = await _pick_region(plan)
+        if not picked:
+            # Нет стока ни по странам, ни Pack — мягкий ответ, не "no_region"
+            return web.json_response({"error": "no_stock"}, status=409)
+        region, _ = picked
+    elif store.is_premium_region(region) and not PLANS[plan]["premium_access"]:
+        return web.json_response({"error": "region_locked"}, status=400)
 
     full = promo_price if is_promo else pay.price_rub(plan, devices, period)
     spent = await db.total_spent(user_id)
     loyalty_discount = full * pay.loyalty_percent_for(spent) // 100
 
-    # Приветственная/возвратная скидка мини-аппа — право на неё перепроверяем
-    # на сервере, клиентскому флагу не доверяем (иначе любой мог бы прислать
-    # use_special_offer=true и получить скидку без права на неё).
-    # На акционную цену (store.PROMO) эта скидка НЕ распространяется —
-    # акция уже даёт минимальную цену сама по себе.
     use_offer = bool(body.get("use_special_offer")) and not is_promo
     offer_applied = False
     if use_offer and await db.webapp_offer_eligible(user_id):
@@ -382,13 +405,10 @@ async def api_create_payment(request):
     to_pay = full - discount
     balance = await db.get_balance(user_id)
 
-    # ── Баланса не хватает — сразу просим пополнить, ДО брони сервера.
-    # Никакой Lava-ссылки на оплату тарифа больше не создаём.
     if balance < to_pay:
         await db.log_event(user_id, "order_failed", amount=to_pay,
                             meta={"reason": "need_topup", "plan": plan, "devices": devices,
-                                  "period": period,
-                                  "region": region if not is_promo else "промо: разные страны",
+                                  "period": period, "region": region or pack_region,
                                   "balance": balance},
                             source="webapp")
         return web.json_response({
@@ -397,29 +417,67 @@ async def api_create_payment(request):
             "balance": balance,
         }, status=409)
 
+    use_pack = skip_loc or (region == pack_region)
+
     if is_promo:
         reserved = await db.reserve_random(devices, user_id)
+        if reserved is None:
+            await db.log_event(user_id, "order_failed",
+                                meta={"reason": "no_stock", "plan": plan, "devices": devices,
+                                      "period": period, "region": "promo"}, source="webapp")
+            return web.json_response({"error": "no_stock"}, status=409)
+        config_ids = [c["id"] for c in reserved]
+        region = ", ".join(sorted({c["region"] for c in reserved}))
+    elif use_pack:
+        # Склад ссылок (vless Pack). Не хватает — config_ids=[], simple_fulfill (ручная выдача).
+        config_ids = []
+        reserved_rows = []
+        for _ in range(max(1, devices)):
+            try:
+                row = await db.take_one_free_link(user_id)
+            except TypeError:
+                row = await db.take_one_free_link()
+            if not row:
+                break
+            reserved_rows.append(row)
+        if len(reserved_rows) >= max(1, devices):
+            from config import PERIOD_DAYS
+            days = int(PERIOD_DAYS.get(period, 30))
+            for row in reserved_rows:
+                sold = await db.mark_link_sold(row["id"], user_id, plan, period, days)
+                if sold:
+                    config_ids.append(sold["id"])
+            region = pack_region
+        else:
+            # откат partial-брони
+            for row in reserved_rows:
+                try:
+                    await db.free_configs([row["id"]])
+                except Exception:
+                    try:
+                        import aiosqlite
+                        async with aiosqlite.connect(db.DB_PATH) as dbx:
+                            await dbx.execute(
+                                "UPDATE configs SET status='free', user_id=NULL, reserved_at=NULL WHERE id=?",
+                                (row["id"],),
+                            )
+                            await dbx.commit()
+                    except Exception:
+                        pass
+            config_ids = []
+            region = pack_region
     else:
         reserved = await db.reserve_purchase(region, devices, user_id)
+        if reserved is None:
+            await db.log_event(user_id, "order_failed",
+                                meta={"reason": "no_stock", "plan": plan, "devices": devices,
+                                      "period": period, "region": region}, source="webapp")
+            return web.json_response({"error": "no_stock"}, status=409)
+        config_ids = [c["id"] for c in reserved]
 
-    if reserved is None:
-        # Баланса хватает, но серверов нет — это реальный дефицит стока.
-        await db.log_event(user_id, "order_failed",
-                            meta={"reason": "no_stock", "plan": plan, "devices": devices,
-                                  "period": period, "region": region}, source="webapp")
-        return web.json_response({"error": "no_stock"}, status=409)
-
-    config_ids = [c["id"] for c in reserved]
-
-    # Для акции регион заказа — просто список реально выданных стран
-    # (конфиги могли достаться из разных регионов).
-    if is_promo:
-        region = ", ".join(sorted({c["region"] for c in reserved}))
-
-    # Списываем баланс СРАЗУ. Если списание не удалось (гонка запросов,
-    # баланс успел измениться) — освобождаем забронированные конфиги.
     if not await db.deduct_balance(user_id, to_pay):
-        await db.free_configs(config_ids)
+        if config_ids:
+            await db.free_configs(config_ids)
         fresh_balance = await db.get_balance(user_id)
         return web.json_response({
             "error": "need_topup",
@@ -427,22 +485,52 @@ async def api_create_payment(request):
             "balance": fresh_balance,
         }, status=409)
 
-    order_id = await db.create_order(user_id, plan, devices, period, region, config_ids,
-                                      full, discount, to_pay)
+    order_id = await db.create_order(
+        user_id, plan, devices, period, region or pack_region,
+        config_ids, full, discount, to_pay,
+    )
     lang = await db.get_lang(user_id)
-
-    # Оплата с баланса — сразу выдаём тариф.
     order = await db.get_order(order_id)
-    await handlers_user._fulfill(_TargetShim(user_id), user_id, order, bot,
-                                  paid_money=False, lang=lang, source="webapp")
+
+    if use_pack and not config_ids:
+        # Склад пуст — очередь ручной выдачи
+        try:
+            from simple_fulfill import fulfill_after_payment
+            await fulfill_after_payment(
+                bot,
+                user_id=user_id,
+                plan=plan,
+                devices=devices,
+                period=period,
+                amount_rub=to_pay,
+                order_id=order_id,
+                lang=lang,
+            )
+        except Exception as e:
+            log.exception("simple_fulfill failed: %s", e)
+            try:
+                await bot.send_message(
+                    user_id,
+                    "✅ Оплата получена! Готовим доступ — ссылка придёт в этот чат."
+                    if lang != "en" else
+                    "✅ Payment received! Preparing access — link will arrive here.",
+                )
+            except Exception:
+                pass
+        await db.set_order_status(order_id, "paid")
+    else:
+        await handlers_user._fulfill(
+            _TargetShim(user_id), user_id, order, bot,
+            paid_money=False, lang=lang, source="webapp",
+        )
+        await db.set_order_status(order_id, "paid")
 
     if offer_applied:
         await db.mark_webapp_offer_used(user_id)
 
-    await db.set_order_status(order_id, "paid")
     await db.log_event(user_id, "order_paid", amount=to_pay,
                         meta={"plan": plan, "devices": devices, "period": period,
-                              "region": region, "order_id": order_id,
+                              "region": region or pack_region, "order_id": order_id,
                               "full_rub": full, "discount": discount,
                               "offer_applied": offer_applied},
                         source="webapp")
@@ -450,12 +538,10 @@ async def api_create_payment(request):
     new_balance = await db.get_balance(user_id)
     return web.json_response({"paid": True, "order_id": order_id, "balance": new_balance})
 
+
 @routes.post("/webhook/lava")
 async def webhook_lava(request: web.Request):
-    """Вебхук от LAVA Business. Названия полей в разных версиях API могут
-    отличаться, поэтому пробуем несколько распространённых вариантов и
-    логируем сырой payload — если что-то не распозналось, будет видно в
-    логах Railway (Deployments -> Logs) и легко поправить руками."""
+    """Вебхук от LAVA Business."""
     raw = await request.text()
     try:
         body = json.loads(raw)
@@ -574,11 +660,7 @@ async def api_get_config(request):
 
 @routes.post("/check_payment")
 async def api_check_payment(request):
-    """Оставлено для обратной совместимости со старыми клиентами мини-аппа.
-
-    Оплата тарифов больше не создаёт внешних счетов (см. /create_payment),
-    поэтому проверять тут, по сути, нечего — заказ либо уже оплачен с
-    баланса и выдан сразу в /create_payment, либо не существует."""
+    """Оставлено для обратной совместимости со старыми клиентами мини-аппа."""
     auth = await _auth(request)
     if not auth:
         return web.json_response({"error": "bad_init_data"}, status=401)
@@ -629,7 +711,6 @@ async def api_apply_promo(request):
             "new_balance": balance,
         })
     elif promo["kind"] == "discount":
-        # Скидочный промокод — возвращаем процент, применяется при следующей покупке
         return web.json_response({
             "ok": True,
             "kind": "discount",
@@ -642,8 +723,7 @@ async def api_apply_promo(request):
 
 @routes.post("/topup")
 async def api_topup(request):
-    """Пополнение баланса через мини-апп — ЕДИНСТВЕННЫЙ путь, где создаётся
-    внешний счёт (LAVA: СБП / карта, либо крипта / Stars)."""
+    """Пополнение баланса через мини-апп — ЕДИНСТВЕННЫЙ путь внешнего счёта (LAVA СБП/карта)."""
     auth = await _auth(request)
     if not auth:
         return web.json_response({"error": "bad_init_data"}, status=401)
@@ -658,8 +738,6 @@ async def api_topup(request):
     if amount < 50:
         return web.json_response({"error": "min_50"}, status=400)
 
-    # Метод оплаты: если фронт явно передал method — используем его (после валидации),
-    # иначе — берём из конфига. В любом случае неизвестное значение → LAVA.
     method = _resolve_payment_method(body.get("method") or PAYMENT_MODE)
 
     topup_id = await db.create_topup(user_id, amount, method)
@@ -668,8 +746,6 @@ async def api_topup(request):
 
     try:
         if method in ("lava", "sbp", "card"):
-            # kind="topup" — orderId у LAVA получится вида "topup-<id>", чтобы
-            # не пересекаться с чем-либо ещё.
             _iid, pay_url = await pay.create_lava_invoice(topup_id, amount, title, kind="topup")
             method = "lava"
         elif method == "crypto":
@@ -678,7 +754,6 @@ async def api_topup(request):
             params = pay.invoice_params(title, title, f"topup:{topup_id}", amount)
             pay_url = await bot.create_invoice_link(**params)
         else:
-            # На всякий случай — LAVA.
             _iid, pay_url = await pay.create_lava_invoice(topup_id, amount, title, kind="topup")
             method = "lava"
     except Exception as e:
@@ -721,8 +796,6 @@ async def api_check_topup(request):
 
     try:
         if method == "lava":
-            # kind="topup" — должен совпадать с тем, что передавалось в
-            # create_lava_invoice при создании этого пополнения в /topup.
             paid = await pay.check_lava_invoice(topup_id, kind="topup")
         elif method == "crypto":
             paid = await pay.check_crypto_invoice(int(invoice_id))
@@ -818,6 +891,7 @@ async def _notify_admin_report(report_id, auth, cfg, reason, comment):
             await bot.send_message(admin_id, text, reply_markup=kb.as_markup())
         except Exception as e:
             log.warning("notify_admin_report to %s failed: %s", admin_id, e)
+
 @routes.post("/admin/stats_summary")
 async def api_admin_stats(request):
     auth = await _auth(request)
@@ -926,10 +1000,12 @@ async def api_freeze_config(request):
         "new_expires_at": new_exp.strftime("%Y-%m-%d"),
         "balance": new_balance,
     })
+
+
 # ─────────────────────────────── запуск ───────────────────────────────
 
 async def on_startup(app: web.Application):
-    app["bot"] = bot   
+    app["bot"] = bot
     await db.init_db()
     await store.load_from_db()
     import bot as bot_module
@@ -948,7 +1024,7 @@ def build_app() -> web.Application:
     app = web.Application()
     app.add_routes(routes)
     app.add_routes(admin_api.routes)
-    app.add_routes(team_api.routes)     # ← добавить эту строку
+    app.add_routes(team_api.routes)
     if os.path.isdir(STATIC_DIR):
         app.router.add_static("/static/", STATIC_DIR, show_index=False)
     app.on_startup.append(on_startup)
