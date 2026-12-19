@@ -1255,24 +1255,57 @@ async def cb_devices(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("per:"))
 async def cb_period(call: CallbackQuery, state: FSMContext):
-    # Режим пака: выбор страны отключён — обработает handlers_pack
-    try:
-        from config import SKIP_LOCATION_PICK
-        if SKIP_LOCATION_PICK:
-            return
-    except Exception:
-        pass
+    """Выбор периода. При SKIP_LOCATION_PICK — пак без стран (сразу к оплате)."""
     lang = await _lang(call.from_user.id)
     rate = await _rate(lang)
-    _, plan, devices, period = call.data.split(":")
-    devices = int(devices)
+    try:
+        _, plan, devices, period = call.data.split(":")
+        devices = int(devices)
+    except Exception:
+        await call.answer()
+        return
+
     full = price_rub(plan, devices, period)
     loy = await _loyalty_pct(call.from_user.id)
     floor = _switch_floor(await state.get_data(), plan)
     disc_pct = max(loy, floor)
     disc = full * disc_pct // 100
-    # Многоустройственный тариф → слот-подписка: регион не выбираем здесь,
-    # устройства активируются по одному в «Мои подключения».
+    to_show = full - disc
+
+    # Режим пака: без выбора страны
+    try:
+        from config import SKIP_LOCATION_PICK
+        skip_loc = bool(SKIP_LOCATION_PICK)
+    except Exception:
+        skip_loc = False
+
+    if skip_loc:
+        kb = InlineKeyboardBuilder()
+        kb.button(
+            text=_tt(lang, f"💳 Купить — {texts.money(to_show, lang, rate)}",
+                     f"💳 Buy — {texts.money(to_show, lang, rate)}"),
+            callback_data=f"packbuy:{plan}:{devices}:{period}",
+        )
+        kb.button(
+            text=_tt(lang, "🎟 Промокод", "🎟 Promo code"),
+            callback_data=f"promoask:{plan}:{devices}:{period}",
+        )
+        kb.button(text=_tt(lang, "⬅️ Назад", "⬅️ Back"), callback_data=f"dev:{plan}:{devices}")
+        kb.adjust(1)
+        try:
+            summary = texts.order_summary(plan, devices, period, full, disc, lang, rate)
+        except Exception:
+            summary = f"{plan} · {devices} · {period}\n{full} ₽"
+        note = _tt(
+            lang,
+            "\n\n🌐 <i>Пак серверов (Happ / INCY). После оплаты ссылка придёт в этот чат.</i>",
+            "\n\n🌐 <i>Server pack (Happ / INCY). Link arrives in this chat after payment.</i>",
+        )
+        await _edit(call, summary + note, kb.as_markup())
+        await call.answer()
+        return
+
+    # Старый режим: слоты / выбор страны
     if devices > 1:
         await _edit(call, texts.sub_order_summary(plan, devices, period, full, disc, lang, rate),
                     sub_buy_kb(plan, devices, period, lang))
@@ -1287,6 +1320,80 @@ async def cb_period(call: CallbackQuery, state: FSMContext):
     await _edit(call, texts.order_summary(plan, devices, period, full, disc, lang, rate),
                 locations_kb(plan, devices, period, regions, lang))
     await call.answer()
+
+
+@router.callback_query(F.data.startswith("packbuy:"))
+async def cb_packbuy(call: CallbackQuery, bot: Bot, state: FSMContext):
+    """Покупка пака без региона: заказ region=Pack → оплата (баланс / карта / СБП / крипта)."""
+    lang = await _lang(call.from_user.id)
+    rate = await _rate(lang)
+    try:
+        _, plan, devices, period = call.data.split(":")
+        devices = int(devices)
+    except Exception:
+        await call.answer()
+        return
+
+    full = price_rub(plan, devices, period)
+    data = await state.get_data()
+    promo_code = data.get("promo_code")
+    promo_percent = data.get("promo_percent", 0)
+    if data.get("promo_ctx") != f"{plan}:{devices}:{period}":
+        promo_code, promo_percent = None, 0
+    promo_disc, promo_code, _eff = await _resolve_discount(
+        call.from_user.id, full, promo_code, promo_percent, _switch_floor(data, plan)
+    )
+    to_pay = full - promo_disc
+    region = "Pack"
+
+    bal = await db.get_balance(call.from_user.id)
+
+    # хватает баланса — списываем и выдаём сразу
+    if bal >= to_pay and to_pay > 0:
+        if not await db.deduct_balance(call.from_user.id, to_pay):
+            await call.answer(_tt(lang, "Недостаточно средств.", "Not enough balance."), show_alert=True)
+            return
+        order_id = await db.create_order(
+            call.from_user.id, plan, devices, period, region, [],
+            full, promo_disc, to_pay,
+        )
+        if promo_code:
+            await db.set_order_promo(order_id, promo_code)
+            await _consume_promo(promo_code, call.from_user.id)
+        await state.clear()
+        await call.answer()
+        await call.message.answer(
+            _tt(lang, f"💳 Списано с баланса: <b>{texts.money(to_pay, lang, rate)}</b>",
+                f"💳 Charged from balance: <b>{texts.money(to_pay, lang, rate)}</b>")
+        )
+        order = await db.get_order(order_id)
+        await _fulfill(call.message, call.from_user.id, order, bot, paid_money=False, lang=lang)
+        return
+
+    if to_pay <= 0:
+        order_id = await db.create_order(
+            call.from_user.id, plan, devices, period, region, [],
+            full, promo_disc, 0,
+        )
+        if promo_code:
+            await db.set_order_promo(order_id, promo_code)
+            await _consume_promo(promo_code, call.from_user.id)
+        await state.clear()
+        await call.answer()
+        order = await db.get_order(order_id)
+        await _fulfill(call.message, call.from_user.id, order, bot, paid_money=False, lang=lang)
+        return
+
+    # баланса не хватает — заказ + выбор оплаты (СБП / карта / крипта)
+    order_id = await db.create_order(
+        call.from_user.id, plan, devices, period, region, [],
+        full, promo_disc, to_pay,
+    )
+    if promo_code:
+        await db.set_order_promo(order_id, promo_code)
+    await state.clear()
+    await call.answer()
+    await _offer_payment(call.message, bot, call.from_user.id, order_id, lang)
 
 
 @router.callback_query(F.data.startswith("subbuy:"))
